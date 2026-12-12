@@ -1,0 +1,282 @@
+# Dynamic Volatility Fee Hook — Uniswap v4
+
+A Uniswap v4 hook that makes the LP fee **respond to realized volatility** on a per-pool basis.
+
+- Calm markets trade close to a low base fee.
+- Volatile markets automatically pay a higher fee, capped by the pool owner.
+- Volatility is measured on-chain from observed price changes using an EWMA, then decays over time.
+
+Built with Solidity `0.8.26`, Foundry and Uniswap `v4-core v4.0.0`.
+
+---
+
+## Why this design
+
+Uniswap v4 lets a hook override the LP fee on every swap by returning a value with
+`LPFeeLibrary.OVERRIDE_FEE_FLAG` set. That turns a fee from a static number into a small
+on-chain policy engine.
+
+Most static-fee pools are mispriced in at least one regime:
+
+- during calm periods a high fee overcharges traders;
+- right after a large move a low fee underprices the risk borne by LPs.
+
+This hook keeps the fee low while price is stable and raises it when price moves, using
+information the pool already produces. It is a lightweight, dependency-free alternative to
+external volatility oracles.
+
+> The same hook skeleton can be repurposed for a limit-order / rebate hook. That variant is
+> listed under [Roadmap](#roadmap).
+
+---
+
+## How it works
+
+### Hook permissions
+
+v4 reads the low 14 bits of the hook address to decide which callbacks to invoke. This hook
+implements three callbacks:
+
+| Callback | Purpose | Flag |
+| --- | --- | --- |
+| `afterInitialize` | Seed the pool's last price and timestamp | `1 << 12` (`0x1000`) |
+| `beforeSwap` | Return the volatility-adjusted LP fee override | `1 << 7` (`0x80`) |
+| `afterSwap` | Observe the post-swap price and update the EWMA | `1 << 6` (`0x40`) |
+
+The required address suffix is therefore:
+
+```text
+0x10C0  (4288 decimal)
+```
+
+The constructor calls `Hooks.validateHookPermissions`, so deploying to an address without
+those bits reverts. Deployment must be CREATE2-mined; see [Deployment](#deployment).
+
+### Volatility model
+
+For each `PoolId` the hook stores:
+
+```solidity
+struct VolatilityState {
+    uint160 lastSqrtPriceX96; // last observed sqrt price
+    uint64  lastTimestamp;    // last observation time
+    uint128 ewmaAbsReturn;    // EWMA of |return|, WAD-scaled
+    bool    initialized;
+}
+```
+
+On every swap:
+
+1. **Observe** the post-swap price and compute the absolute relative change:
+
+   ```text
+   observation = |p_now - p_last| / p_last        (WAD = 1e18)
+   ```
+
+2. **Decay** the previous estimate linearly toward zero over `decayWindow`:
+
+   ```text
+   decayed = ewma * max(0, decayWindow - elapsed) / decayWindow
+   ```
+
+3. **Blend** the observation into the EWMA:
+
+   ```text
+   ewma = decayed * (1 - alpha) + observation * alpha
+   ```
+
+4. On the next **`beforeSwap`**, convert the (decayed) EWMA into a fee:
+
+   ```text
+   fee = clamp(baseFee + volatilityMultiplier * ewma / 1e18, minFee, maxFee)
+   ```
+
+   and return it as `LPFeeLibrary.OVERRIDE_FEE_FLAG | fee`.
+
+### Default parameters
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `baseFee` | `500` | 0.05% — fee at zero volatility |
+| `minFee` | `100` | 0.01% — lower clamp |
+| `maxFee` | `10_000` | 1.00% — upper clamp |
+| `volatilityMultiplier` | `1_000_000` | 0.1% EWMA → +0.1% fee |
+| `alpha` | `0.2e18` | 20% weight on the newest observation |
+| `decayWindow` | `1 hours` | time for a stale estimate to decay to zero |
+
+Fees are expressed in hundredths of a bip, the same unit as Uniswap v4 (`1_000_000 = 100%`).
+
+Worked example: a swap moves price by 0.1% (`ewma = 1e15`). The fee premium is
+`1e15 * 1e6 / 1e18 = 1_000`, so the next swap pays `500 + 1_000 = 1_500` (0.15%).
+
+---
+
+## Contract API
+
+### Hook callbacks (PoolManager only)
+
+```solidity
+function afterInitialize(address, PoolKey calldata key, uint160 sqrtPriceX96, int24)
+    external returns (bytes4);
+
+function beforeSwap(address, PoolKey calldata key, IPoolManager.SwapParams calldata, bytes calldata)
+    external returns (bytes4, BeforeSwapDelta, uint24);
+
+function afterSwap(address, PoolKey calldata key, IPoolManager.SwapParams calldata, BalanceDelta, bytes calldata)
+    external returns (bytes4, int128);
+```
+
+All three revert with `NotPoolManager()` unless `msg.sender == address(poolManager)`.
+
+### Views
+
+```solidity
+function feeFor(PoolId id) external view returns (uint24);
+function feeFor(PoolKey calldata key) external view returns (uint24);
+function volatilityOf(PoolId id) external view returns (uint256);           // decayed EWMA
+function stateOf(PoolId id) external view returns (VolatilityState memory);  // raw state
+function clampFee(uint256 fee) external view returns (uint24);
+```
+
+### Admin (`onlyOwner`)
+
+```solidity
+function setFeeBounds(uint24 baseFee, uint24 minFee, uint24 maxFee) external;
+function setVolatilityMultiplier(uint256 multiplier) external;
+function setAlpha(uint256 alpha) external;          // must be <= 1e18
+function setDecayWindow(uint64 window) external;
+```
+
+`setFeeBounds` enforces `minFee <= baseFee <= maxFee <= 1_000_000`.
+
+### Events
+
+```solidity
+event PoolInitialized(PoolId indexed poolId, uint160 sqrtPriceX96);
+event VolatilityUpdated(PoolId indexed poolId, uint256 observation, uint256 ewmaAbsReturn);
+event FeeUpdated(PoolId indexed poolId, uint24 fee);
+```
+
+---
+
+## Build & test
+
+```bash
+export PATH="$HOME/.foundry/bin:$PATH"
+forge install          # only if lib/ is empty
+forge build
+forge test
+forge test -vvv        # traces
+```
+
+Result on the reference environment:
+
+```text
+Ran 21 tests for test/DynamicVolatilityFeeHook.t.sol
+21 passed; 0 failed; 0 skipped
+```
+
+The suite covers:
+
+- hook address flag correctness and constructor validation;
+- `PoolManager`-only access on every callback;
+- initial state seeding via `afterInitialize`;
+- fee rising after a volatile swap and staying under `maxFee`;
+- the actual fee emitted during `beforeSwap` (parsed from logs);
+- linear decay back to the base fee;
+- fee clamping, disabled premium (`multiplier = 0`) and frozen EWMA (`alpha = 0`);
+- independent volatility state for two pools sharing one hook;
+- symmetric absolute-return measurement;
+- admin setters, bounds validation and ownership checks.
+
+### Test infrastructure
+
+Tests inherit Uniswap's `Deployers` helper to spin up a real `PoolManager`, swap router,
+liquidity router and ERC-20 tokens. The hook is attached to a pool initialized with
+`LPFeeLibrary.DYNAMIC_FEE_FLAG`.
+
+`test/utils/HookMiner.sol` brute-forces a CREATE2 salt so the deployed address ends in
+`0x10C0`. Tests deploy with `new DynamicVolatilityFeeHook{salt: salt}(...)` and assert the
+mined address matches.
+
+---
+
+## Deployment
+
+The deployment script mines the salt against Foundry's canonical CREATE2 factory
+(`0x4e59b44847b379578588920cA78FbF26c0B4956C`) and verifies the resulting address.
+
+```bash
+export PATH="$HOME/.foundry/bin:$PATH"
+
+POOL_MANAGER=0x... \
+OWNER=0x... \
+forge script script/Deploy.s.sol:Deploy \
+  --rpc-url "$RPC_URL" \
+  --broadcast
+```
+
+Required env:
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `POOL_MANAGER` | yes | The chain's Uniswap v4 `PoolManager` |
+| `OWNER` | no | Fee-model owner (defaults to broadcaster) |
+
+After deployment, initialize a pool with the hook and a **dynamic fee**:
+
+```solidity
+PoolKey memory key = PoolKey({
+    currency0: currency0,
+    currency1: currency1,
+    fee: LPFeeLibrary.DYNAMIC_FEE_FLAG, // 0x800000
+    tickSpacing: 60,
+    hooks: IHooks(deployedHook)
+});
+poolManager.initialize(key, sqrtPriceX96);
+```
+
+The hook works with any number of pools simultaneously; state is keyed by `PoolId`.
+
+A local dry run (no `--broadcast`) prints the deterministic hook address and its flag
+suffix, e.g. `Flags: 4288` (`0x10C0`).
+
+---
+
+## Design decisions & limitations
+
+- **Single global fee policy.** Fee parameters are shared by every pool that uses the hook.
+  Per-pool configuration would be a natural extension.
+- **Heuristic, not an oracle.** Volatility is inferred from the pool's own price. A single
+  large swap can raise the next swap's fee; `alpha`, `maxFee` and `decayWindow` bound the
+  effect, but this is not manipulation-proof.
+- **Linear decay.** Chosen for gas efficiency and predictability. An exponential decay
+  (e.g. per-second fixed-point factor) would be smoother at higher gas cost.
+- **No fee accrual to a third party.** The fee is the standard LP fee; the hook does not take
+  a cut. A rebate/limit-order variant could add `afterSwap` deltas and a claim ledger.
+- **Not audited.** Treat as a reference implementation.
+
+## Roadmap
+
+- Per-pool fee configuration and an owner-configurable `PoolId => config` mapping.
+- Optional TWAP/median smoothing over multiple observations.
+- A **limit-order + rebate** variant: `beforeSwap` returns a delta to fill resting orders and
+  `afterSwap` accrues rebates to makers.
+- Fork tests against a live `PoolManager` deployment.
+
+---
+
+## File layout
+
+```text
+uniswap-v4-dynamic-fee-hook/
+├── foundry.toml
+├── remappings.txt
+├── src/
+│   └── DynamicVolatilityFeeHook.sol
+├── test/
+│   ├── DynamicVolatilityFeeHook.t.sol
+│   └── utils/HookMiner.sol
+└── script/
+    └── Deploy.s.sol
+```

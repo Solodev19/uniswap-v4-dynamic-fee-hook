@@ -1,0 +1,6 @@
+forge-std/=lib/forge-std/src/
+solmate/=lib/solmate/
+v4-core/test/=lib/v4-core/test/
+v4-core/=lib/v4-core/src/
+@openzeppelin/=lib/openzeppelin-contracts/
+ds-test/=lib/forge-std/lib/ds-test/src/

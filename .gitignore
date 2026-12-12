@@ -1,0 +1,16 @@
+# Foundry
+out/
+cache/
+broadcast/
+
+# Coverage
+coverage/
+lcov.info
+
+# Environment
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+*.swp
