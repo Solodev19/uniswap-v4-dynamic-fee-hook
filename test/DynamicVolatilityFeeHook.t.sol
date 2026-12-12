@@ -52,6 +52,16 @@ contract DynamicVolatilityFeeHookTest is Test, Deployers {
         new DynamicVolatilityFeeHook(manager, address(this));
     }
 
+    function testInitializeStaticFeePoolReverts() public {
+        // A pool that is not initialized with DYNAMIC_FEE_FLAG cannot use this hook.
+        PoolKey memory staticKey = PoolKey({
+            currency0: currency0, currency1: currency1, fee: 3000, tickSpacing: 60, hooks: IHooks(address(hook))
+        });
+
+        vm.expectRevert();
+        manager.initialize(staticKey, SQRT_PRICE_1_1);
+    }
+
     function testAfterInitializeSeedsState() public view {
         DynamicVolatilityFeeHook.VolatilityState memory s = hook.stateOf(hookId);
         assertTrue(s.initialized, "initialized");
@@ -175,7 +185,7 @@ contract DynamicVolatilityFeeHookTest is Test, Deployers {
         assertEq(hook.clampFee(type(uint64).max), hook.maxFee(), "above max");
     }
 
-    function testAbsReturnSymmetric() public {
+    function testAbsReturnSymmetric() public pure {
         // A 1% up move and a 1% down move should produce the same observation.
         uint160 p0 = SQRT_PRICE_1_1;
         uint160 up = uint160(uint256(p0) + uint256(p0) / 100);

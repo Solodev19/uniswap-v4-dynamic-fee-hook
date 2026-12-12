@@ -85,6 +85,10 @@ On every swap:
    ewma = decayed * (1 - alpha) + observation * alpha
    ```
 
+   The observation is saturated to `uint128` and the blend uses two `Math.mulDiv` calls, so a
+   pathological price can never overflow the computation and revert a swap. The result is
+   saturated again before storage.
+
 4. On the next **`beforeSwap`**, convert the (decayed) EWMA into a fee:
 
    ```text
@@ -128,6 +132,9 @@ function afterSwap(address, PoolKey calldata key, IPoolManager.SwapParams callda
 
 All three revert with `NotPoolManager()` unless `msg.sender == address(poolManager)`.
 
+`afterInitialize` also reverts with `NotDynamicFeePool()` if the pool was not initialized with
+`LPFeeLibrary.DYNAMIC_FEE_FLAG`, because v4 only applies a fee override on dynamic-fee pools.
+
 ### Views
 
 ```solidity
@@ -147,7 +154,9 @@ function setAlpha(uint256 alpha) external;          // must be <= 1e18
 function setDecayWindow(uint64 window) external;
 ```
 
-`setFeeBounds` enforces `minFee <= baseFee <= maxFee <= 1_000_000`.
+`setFeeBounds` enforces `minFee <= baseFee <= maxFee <= MAX_FEE_CEILING` (`1_000_000`, i.e.
+100%). `setVolatilityMultiplier` rejects values above `MAX_VOLATILITY_MULTIPLIER` (`1e36`)
+with `MultiplierTooLarge` so the fee `mulDiv` can never overflow.
 
 ### Events
 
@@ -172,22 +181,26 @@ forge test -vvv        # traces
 Result on the reference environment:
 
 ```text
-Ran 21 tests for test/DynamicVolatilityFeeHook.t.sol
-21 passed; 0 failed; 0 skipped
+Ran 22 tests for test/DynamicVolatilityFeeHook.t.sol
+Ran 5 tests for test/HookHardening.t.sol
+27 passed; 0 failed; 0 skipped
 ```
 
 The suite covers:
 
 - hook address flag correctness and constructor validation;
 - `PoolManager`-only access on every callback;
-- initial state seeding via `afterInitialize`;
+- initial state seeding via `afterInitialize` and rejection of static-fee pools;
 - fee rising after a volatile swap and staying under `maxFee`;
 - the actual fee emitted during `beforeSwap` (parsed from logs);
 - linear decay back to the base fee;
 - fee clamping, disabled premium (`multiplier = 0`) and frozen EWMA (`alpha = 0`);
 - independent volatility state for two pools sharing one hook;
 - symmetric absolute-return measurement;
-- admin setters, bounds validation and ownership checks.
+- admin setters, bounds validation and ownership checks;
+- bounded volatility multiplier;
+- extreme-price overflow resistance using a mock pool manager that reports `sqrtPriceX96 = 1`
+  and `type(uint160).max`.
 
 ### Test infrastructure
 
@@ -254,7 +267,8 @@ suffix, e.g. `Flags: 4288` (`0x10C0`).
   (e.g. per-second fixed-point factor) would be smoother at higher gas cost.
 - **No fee accrual to a third party.** The fee is the standard LP fee; the hook does not take
   a cut. A rebate/limit-order variant could add `afterSwap` deltas and a claim ledger.
-- **Not audited.** Treat as a reference implementation.
+- **Not audited.** Treat as a reference implementation. An internal review and hardening pass is
+  documented in [`../AUDIT.md`](../AUDIT.md); it is not a substitute for a professional audit.
 
 ## Roadmap
 
@@ -276,6 +290,7 @@ uniswap-v4-dynamic-fee-hook/
 │   └── DynamicVolatilityFeeHook.sol
 ├── test/
 │   ├── DynamicVolatilityFeeHook.t.sol
+│   ├── HookHardening.t.sol
 │   └── utils/HookMiner.sol
 └── script/
     └── Deploy.s.sol

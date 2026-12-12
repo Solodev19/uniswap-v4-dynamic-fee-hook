@@ -45,6 +45,10 @@ contract DynamicVolatilityFeeHook is Ownable {
     /// @dev Absolute upper bound for configured fees: 100% (1_000_000 hundredths of a bip).
     uint24 public constant MAX_FEE_CEILING = 1_000_000;
 
+    /// @dev Upper bound on the volatility multiplier. Keeps `mulDiv` results far from
+    ///      uint256 overflow even for pathological price observations.
+    uint256 public constant MAX_VOLATILITY_MULTIPLIER = 1e36;
+
     /// @notice Hook permissions encoded in the deployed address (low 14 bits).
     ///         afterInitialize (1 << 12) | beforeSwap (1 << 7) | afterSwap (1 << 6).
     uint160 public constant REQUIRED_FLAGS = 0x10C0;
@@ -116,6 +120,8 @@ contract DynamicVolatilityFeeHook is Ownable {
     error FeeTooLarge(uint24 fee);
     error InvalidFeeBounds();
     error InvalidAlpha();
+    error MultiplierTooLarge(uint256 multiplier);
+    error NotDynamicFeePool();
 
     // ---------------------------------------------------------------------
     // Modifiers
@@ -150,11 +156,15 @@ contract DynamicVolatilityFeeHook is Ownable {
     // ---------------------------------------------------------------------
 
     /// @notice Seeds the volatility tracker with the pool's starting price.
+    /// @dev Reverts if the pool was not initialized with `DYNAMIC_FEE_FLAG`, because the hook
+    ///      can only return a fee override on dynamic-fee pools.
     function afterInitialize(address, PoolKey calldata key, uint160 sqrtPriceX96, int24)
         external
         onlyPoolManager
         returns (bytes4)
     {
+        if (!key.fee.isDynamicFee()) revert NotDynamicFeePool();
+
         PoolId id = key.toId();
         _states[id] = VolatilityState({
             lastSqrtPriceX96: sqrtPriceX96, lastTimestamp: uint64(block.timestamp), ewmaAbsReturn: 0, initialized: true
@@ -230,6 +240,7 @@ contract DynamicVolatilityFeeHook is Ownable {
     }
 
     function setVolatilityMultiplier(uint256 newMultiplier) external onlyOwner {
+        if (newMultiplier > MAX_VOLATILITY_MULTIPLIER) revert MultiplierTooLarge(newMultiplier);
         volatilityMultiplier = newMultiplier;
         emit VolatilityMultiplierUpdated(newMultiplier);
     }
@@ -267,7 +278,12 @@ contract DynamicVolatilityFeeHook is Ownable {
         uint256 decayed = _decay(s.ewmaAbsReturn, elapsed);
         uint256 observation = _absReturn(s.lastSqrtPriceX96, currentPrice);
 
-        uint256 nextEwma = (decayed * (WAD - alpha) + observation * alpha) / WAD;
+        // Saturate the observation to the storage width before blending. A pool with a
+        // pathological (near-zero or extreme) price must never make this hook revert.
+        if (observation > type(uint128).max) observation = type(uint128).max;
+
+        // Split the blend into two mulDiv calls so no intermediate product can overflow.
+        uint256 nextEwma = Math.mulDiv(decayed, WAD - alpha, WAD) + Math.mulDiv(observation, alpha, WAD);
         if (nextEwma > type(uint128).max) nextEwma = type(uint128).max;
 
         s.ewmaAbsReturn = uint128(nextEwma);
