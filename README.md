@@ -1,5 +1,10 @@
 # Dynamic Volatility Fee Hook — Uniswap v4
 
+[![tests](https://github.com/Solodev19/uniswap-v4-dynamic-fee-hook/actions/workflows/test.yml/badge.svg)](https://github.com/Solodev19/uniswap-v4-dynamic-fee-hook/actions/workflows/test.yml)
+[![Solidity](https://img.shields.io/badge/Solidity-0.8.26-363636?logo=solidity&logoColor=white)](https://soliditylang.org)
+[![Foundry](https://img.shields.io/badge/Built%20with-Foundry-000000)](https://book.getfoundry.sh/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+
 A Uniswap v4 hook that makes the LP fee **respond to realized volatility** on a per-pool basis.
 
 - Calm markets trade close to a low base fee.
@@ -268,7 +273,7 @@ suffix, e.g. `Flags: 4288` (`0x10C0`).
 - **No fee accrual to a third party.** The fee is the standard LP fee; the hook does not take
   a cut. A rebate/limit-order variant could add `afterSwap` deltas and a claim ledger.
 - **Not audited.** Treat as a reference implementation. An internal review and hardening pass is
-  documented in [`../AUDIT.md`](../AUDIT.md); it is not a substitute for a professional audit.
+  documented in [`AUDIT.md`](./AUDIT.md); it is not a substitute for a professional audit.
 
 ## Roadmap
 
