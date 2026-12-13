@@ -161,7 +161,8 @@ function setDecayWindow(uint64 window) external;
 
 `setFeeBounds` enforces `minFee <= baseFee <= maxFee <= MAX_FEE_CEILING` (`1_000_000`, i.e.
 100%). `setVolatilityMultiplier` rejects values above `MAX_VOLATILITY_MULTIPLIER` (`1e36`)
-with `MultiplierTooLarge` so the fee `mulDiv` can never overflow.
+with `MultiplierTooLarge` so the fee `mulDiv` can never overflow. Ownership uses
+`Ownable2Step`: a transfer only completes after the new owner calls `acceptOwnership()`.
 
 ### Events
 
@@ -186,9 +187,9 @@ forge test -vvv        # traces
 Result on the reference environment:
 
 ```text
-Ran 22 tests for test/DynamicVolatilityFeeHook.t.sol
+Ran 24 tests for test/DynamicVolatilityFeeHook.t.sol
 Ran 5 tests for test/HookHardening.t.sol
-27 passed; 0 failed; 0 skipped
+29 passed; 0 failed; 0 skipped
 ```
 
 The suite covers:
@@ -202,7 +203,7 @@ The suite covers:
 - fee clamping, disabled premium (`multiplier = 0`) and frozen EWMA (`alpha = 0`);
 - independent volatility state for two pools sharing one hook;
 - symmetric absolute-return measurement;
-- admin setters, bounds validation and ownership checks;
+- admin setters, bounds validation, owner-only access and two-step ownership transfer;
 - bounded volatility multiplier;
 - extreme-price overflow resistance using a mock pool manager that reports `sqrtPriceX96 = 1`
   and `type(uint160).max`.
@@ -216,6 +217,53 @@ liquidity router and ERC-20 tokens. The hook is attached to a pool initialized w
 `test/utils/HookMiner.sol` brute-forces a CREATE2 salt so the deployed address ends in
 `0x10C0`. Tests deploy with `new DynamicVolatilityFeeHook{salt: salt}(...)` and assert the
 mined address matches.
+
+---
+
+## Tool-verified audit
+
+> **Not a professional audit.** The per-finding review and hardening history live in
+> [`AUDIT.md`](./AUDIT.md); this section records the *tool* evidence for the working tree
+> that review ended in (post-hardening: `Ownable2Step`, saturating EWMA math, bounded
+> volatility multiplier, static-fee-pool rejection). The commands below reproduce the
+> numbers one-for-one.
+
+Toolchain: `forge 1.10.1` (commit `7c15a1d`), `solc 0.8.26`, `evm_version = cancun`.
+Verified **2026-12-13**.
+
+| Tool | Command | Result |
+| --- | --- | --- |
+| Format | `forge fmt --check` | clean |
+| Build | `forge build` | clean |
+| Tests | `forge test` | **29 passed, 0 failed** (24 in `DynamicVolatilityFeeHook.t.sol` + 5 in `HookHardening.t.sol`) |
+| Coverage | `forge coverage` | `src/DynamicVolatilityFeeHook.sol`: **96.43% lines** (81/84) · 90.83% statements (99/109) · 72.22% branches (13/18) · **94.74% funcs** (18/19) |
+| Lint | `forge lint` | **0 findings** |
+
+What the coverage gaps are (machine-generated with `forge coverage --report gaps`):
+
+- the `feeFor(PoolKey)` overload (L225–226) is the one uncovered function — tests exercise
+  the `PoolId` overload; the key-based one is a thin alias;
+- defensive branches that no test triggers: the constructor's `ZeroAddress` revert, the
+  not-yet-`initialized` guards in `_feeFor` / `_updateVolatility` (only reachable if the pool
+  never ran `afterInitialize`), and the `_absReturn` `lastPrice == 0` guard;
+- the post-blend `nextEwma` saturation clamp — the extreme-price tests saturate the *input*
+  `observation` but never drive the blended result past `type(uint128).max`, so that
+  direction stays uncovered (both saturations are kept because either one alone could be
+  wrong).
+
+Every fix in [`AUDIT.md`](./AUDIT.md) has a named regression test in the suite above.
+
+**Repository hygiene** (checked 2026-12-13): no private keys or secrets in the tracked tree —
+`git ls-files` contains no `.env`, key, or broadcast artifact. Deploy keys and RPC URLs come
+from a git-ignored `.env` (`.env.example` is committed with `PRIVATE_KEY=0x...` placeholders
+only). Local and Base-Sepolia-testnet `broadcast/` runs, plus `out/` and `cache/`, are
+git-ignored. **CI** (`.github/workflows/test.yml`) runs `forge fmt --check`, `forge build`
+and `forge test -vvv` on every push to `main` and on every PR.
+
+This section is a tool-based re-verification; the repo remains **not audited by a third
+party** — treat it as a reference implementation (residual risks are listed under
+[Design decisions & limitations](#design-decisions--limitations) and in
+[`AUDIT.md`](./AUDIT.md)).
 
 ---
 
@@ -309,6 +357,8 @@ and re-queries the deployed hook with `cast` to prove the values above come from
   (e.g. per-second fixed-point factor) would be smoother at higher gas cost.
 - **No fee accrual to a third party.** The fee is the standard LP fee; the hook does not take
   a cut. A rebate/limit-order variant could add `afterSwap` deltas and a claim ledger.
+- **Owner trust.** Fee parameters are owner-controlled. Use a timelock or multisig for
+  production; two-step ownership prevents a typo from permanently losing admin control.
 - **Not audited.** Treat as a reference implementation. An internal review and hardening pass is
   documented in [`AUDIT.md`](./AUDIT.md); it is not a substitute for a professional audit.
 

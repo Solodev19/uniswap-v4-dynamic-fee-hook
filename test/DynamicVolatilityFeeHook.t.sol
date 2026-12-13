@@ -233,6 +233,31 @@ contract DynamicVolatilityFeeHookTest is Test, Deployers {
         hook.setFeeBounds(500, 100, 1_000);
     }
 
+    function testOwnershipTransferIsTwoStep() public {
+        address newOwner = makeAddr("newOwner");
+
+        hook.transferOwnership(newOwner);
+        assertEq(hook.owner(), address(this), "old owner retains control");
+        assertEq(hook.pendingOwner(), newOwner, "pending owner recorded");
+
+        vm.prank(newOwner);
+        hook.acceptOwnership();
+
+        assertEq(hook.owner(), newOwner, "ownership moved");
+        assertEq(hook.pendingOwner(), address(0), "pending owner cleared");
+    }
+
+    function testOnlyPendingOwnerCanAcceptOwnership() public {
+        address newOwner = makeAddr("newOwner");
+        hook.transferOwnership(newOwner);
+
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
+        hook.acceptOwnership();
+
+        assertEq(hook.owner(), address(this), "ownership unchanged");
+    }
+
     function testSetDecayWindow() public {
         hook.setDecayWindow(2 hours);
         assertEq(hook.decayWindow(), 2 hours);

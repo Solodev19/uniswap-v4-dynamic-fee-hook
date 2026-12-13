@@ -29,6 +29,9 @@ OpenZeppelin Contracts `v5.1.0`.
    contract's global counters.
 6. **Extreme-value testing** of the hook's fixed-point math using a mock pool manager that can
    report pathological sqrt prices.
+7. **Static analysis.** `forge lint` on both projects. The final runs emit no warnings; each
+   scoped suppression is documented at the call site (ERC-7540's explicit `owner` transfer and
+   range-checked width casts).
 
 All findings were fixed, and each fix is covered by a test. Full results are in
 [§4 Test evidence](#4-test-evidence).
@@ -47,6 +50,9 @@ instance. Status is **Fixed** unless stated otherwise.
 | V-3 | Low | Ceil/floor rounding could strand one side of a claim ledger | Fixed |
 | V-4 | Low | Unfulfilled requests had no escape hatch (assets/shares could lock) | Fixed |
 | V-5 | Info | Missing zero-address checks on claim receivers | Fixed |
+| V-6 | Medium | A loss larger than NAV underflowed `totalAssets()` and reverted fulfillments | Fixed |
+| V-7 | Info | Single-step ownership transfer could permanently lose admin control | Fixed |
+| V-8 | Low | Insolvency could spend pending-deposit custody on redemption claims | Fixed |
 | H-1 | Medium | Extreme price observation could overflow the EWMA blend and brick a pool | Fixed |
 | H-2 | Low | Unbounded volatility multiplier could make `mulDiv` revert | Fixed |
 | H-3 | Low | Hook would silently be ineffective on a static-fee pool | Fixed |
@@ -163,6 +169,107 @@ of relying on the asset token to reject it.
 
 ---
 
+### V-6 — Loss larger than NAV could panic `totalAssets()` (Medium, fixed)
+
+Reported after publication. `totalAssets()` used a checked subtraction:
+
+```solidity
+return underlying.balanceOf(address(this)) - totalPendingDepositAssets - redeemReserves;
+```
+
+A loss that made the balance smaller than pending deposits + redemption reserves underflowed
+with panic `0x11`. Because `_convertToShares` and `_convertToAssets` call `totalAssets()`,
+both `fulfillDeposits` and `fulfillRedeems` reverted for as long as the deficit existed. The
+view also violated ERC-4626's requirement that `totalAssets()` not revert.
+
+Losses smaller than NAV were already handled correctly: they simply reduce the share price.
+The failure required a loss larger than NAV, which needs a lossy or rebasing asset because
+this reference keeps assets idle. The vault was also not permanently bricked: pending
+deposits stayed cancellable and `reportYield` could recapitalize it. The panic was still an
+unacceptable failure mode because it was silent and blocked normal operation.
+
+Fix: floor NAV at zero and expose the deficit.
+
+```solidity
+function totalAssets() public view override returns (uint256) {
+    uint256 liabilities = totalPendingDepositAssets + redeemReserves;
+    uint256 balance = underlying.balanceOf(address(this));
+    return balance > liabilities ? balance - liabilities : 0;
+}
+
+function navShortfall() public view returns (uint256) {
+    uint256 liabilities = totalPendingDepositAssets + redeemReserves;
+    uint256 balance = underlying.balanceOf(address(this));
+    return liabilities > balance ? liabilities - balance : 0;
+}
+```
+
+While a shortfall exists, shares are worth zero. `fulfillRedeems` converts pending shares to
+zero assets and leaves them pending, so they remain cancellable. `fulfillDeposits` is
+deferred: no shares are minted at zero NAV and the assets stay pending, so the controller
+can cancel. A manager recapitalizes with `reportYield`, after which fulfillment works again.
+
+An insolvency is inherently lossy: claims against already-reserved redemptions can still fail
+if the reserve itself is undercollateralized. That is documented under residual risks.
+
+**Tests:** `testLossAboveNavFloorsNavAndReportsShortfall`,
+`testLossBelowNavSimplyReducesNav`, `testFuzzTotalAssetsNeverReverts` (256 runs),
+`testFulfillmentsDoNotPanicAfterLossAboveNav`,
+`testPendingDepositRemainsCancellableDuringShortfall`, `testRecapitalizationRestoresNav`.
+
+---
+
+### V-7 — Single-step ownership transfer (Info, fixed)
+
+Both contracts inherited OpenZeppelin `Ownable`. A typo in `transferOwnership` immediately
+moved admin control to the wrong address, with no way to recover it. Both contracts now use
+`Ownable2Step`: the pending owner must call `acceptOwnership()` before the change takes
+effect. The previous owner keeps control until then, and the pending transfer can be
+overwritten or cancelled by the owner.
+
+**Tests:** `testOwnershipTransferIsTwoStep` and `testOnlyPendingOwnerCanAcceptOwnership` in
+both the vault and hook suites.
+
+---
+
+### V-8 — Insolvency could spend pending-deposit custody on redemption claims (Low, fixed)
+
+During a shortfall, `withdraw` and `redeem` only checked the vault's raw token balance. A
+fulfilled redemption could therefore consume assets that belonged to still-pending deposits,
+which then made `cancelDepositRequest` fail for those depositors. The `maxWithdraw` and
+`maxRedeem` views also over-reported what was actually payable, and `fulfillDeposits` could
+mint shares at a zero NAV while the vault was insolvent.
+
+Fix: pending-deposit custody is excluded from redemption liquidity.
+
+```solidity
+function _redemptionLiquidity() internal view returns (uint256) {
+    uint256 balance = underlying.balanceOf(address(this));
+    uint256 pending = totalPendingDepositAssets;
+    return balance > pending ? balance - pending : 0;
+}
+```
+
+`withdraw`, `redeem`, `maxWithdraw` and `maxRedeem` now use this value. If an external loss
+undercollateralizes the redemption reserve, each claim is capped by the remaining reserve
+liquidity while pending depositors can still cancel. `fulfillDeposits` returns without minting
+when `navShortfall() != 0`; the manager recapitalizes with `reportYield` and then fulfils.
+`cancelDepositRequest` reverts with `InsufficientLiquidity` instead of bubbling an opaque
+ERC-20 error if the custody itself is short.
+
+The loss is still real: if the token balance is below pending deposits, cancellations are
+first-come-first-served, and reserved redemptions stay undercollateralized until
+recapitalization. The fix guarantees that redemption claims cannot take custody that is still
+accounted to pending depositors; it cannot create assets that the token destroyed.
+
+**Tests:** `testInsolvencyCannotConsumePendingDepositAssets`,
+`testMaxRedeemIsRedeemableAfterLoss`,
+`testCancelDepositRevertsWithClearErrorWhenCustodyIsShort`,
+`testWithdrawRevertsWithClearErrorWhenReservesAreUnfunded`,
+`testFulfillmentsDoNotPanicAfterLossAboveNav`.
+
+---
+
 ### H-1 — Extreme price observation could brick a pool (Medium, fixed)
 
 **Before**
@@ -235,10 +342,10 @@ multisig in production.
 
 Run from each project directory after `export PATH="$HOME/.foundry/bin:$PATH"`.
 
-### Uniswap v4 dynamic fee hook — **27 passing, 0 failing**
+### Uniswap v4 dynamic fee hook — **29 passing, 0 failing**
 
 ```text
-test/DynamicVolatilityFeeHook.t.sol  22 passed
+test/DynamicVolatilityFeeHook.t.sol  24 passed
 test/HookHardening.t.sol              5 passed
 ```
 
@@ -246,11 +353,12 @@ Coverage includes: CREATE2 flag validation, PoolManager-only guards, EWMA update
 fee clamping, per-pool isolation, admin bounds, static-fee rejection, and extreme-price
 overflow resistance against a mock manager.
 
-### ERC-7540 async vault — **29 passing, 0 failing**
+### ERC-7540 async vault — **43 passing, 0 failing**
 
 ```text
 test/AsyncERC7540Vault.t.sol     17 passed
-test/VaultHardening.t.sol        11 passed (incl. 2 fuzz tests × 256 runs)
+test/VaultHardening.t.sol        15 passed (incl. 2 fuzz tests × 256 runs)
+test/VaultInsolvency.t.sol       10 passed (incl. 1 fuzz test × 256 runs)
 test/VaultInvariant.t.sol         1 invariant suite
 ```
 
@@ -266,7 +374,9 @@ handler reverts** and checks:
 | `invariant_supplyCoversEscrow` | `totalSupply >= balanceOf(vault)` |
 
 The handler exercises deposits, cancels, fulfillments, partial claims by assets and shares,
-redemptions, and yield reporting in random order.
+redemptions, and yield reporting in random order. It only performs solvent operations;
+external losses that push the vault below its liabilities are covered by
+`test/VaultInsolvency.t.sol` and its 256-run fuzz test.
 
 ### Reproduce
 
@@ -299,7 +409,11 @@ These are **design properties**, not bugs, and are documented in the project REA
 - **Yield is manager-reported.** `reportYield` credits the actual tokens received; there is no
   oracle to verify that the reported yield is economically real.
 - **Rebasing / blacklisting tokens.** Solvency relies on `balanceOf` behaving monotonically.
-  Rebasing-down or blacklisting assets can break the accounting assumptions.
+  A rebasing-down or slashed token can still make the vault insolvent. NAV floors at zero and
+  `navShortfall()` reports the deficit. Redemption claims cannot consume pending-deposit
+  custody, but if the token balance itself is below pending deposits, cancellations are
+  first-come-first-served; already-reserved redemptions stay undercollateralized until the
+  manager recapitalizes.
 
 **Uniswap v4 hook**
 
@@ -329,9 +443,15 @@ These are **design properties**, not bugs, and are documented in the project REA
 | Vault | Claim rounding promotes partial claims so ledgers clear together |
 | Vault | Added `cancelDepositRequest` / `cancelRedeemRequest` + events |
 | Vault | Added receiver zero-address checks; `nonReentrant` ordered first |
+| Vault | `totalAssets()` floors at zero after a loss; added `navShortfall()` |
 | Vault | Added hardening tests + stateful invariant suite |
+| Vault | Added loss/insolvency regression suite |
+| Vault | Deferred deposit fulfillment while `navShortfall() != 0` |
+| Vault | Redemption claims and `max*` views exclude pending-deposit custody |
+| Vault | Ownership moved to `Ownable2Step` |
 | Hook | Saturating, overflow-safe EWMA blend |
 | Hook | Bounded volatility multiplier (`MAX_VOLATILITY_MULTIPLIER`) |
 | Hook | Reject non-dynamic-fee pools at initialization |
 | Hook | Added extreme-value and bounds tests |
+| Hook | Ownership moved to `Ownable2Step` |
 | Docs | Added this audit report; updated project READMEs |

@@ -11,6 +11,7 @@ import { Hooks } from "v4-core/libraries/Hooks.sol";
 import { LPFeeLibrary } from "v4-core/libraries/LPFeeLibrary.sol";
 import { StateLibrary } from "v4-core/libraries/StateLibrary.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
+import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @title DynamicVolatilityFeeHook
@@ -29,7 +30,7 @@ import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 ///              fee = clamp(baseFee + volatilityMultiplier * ewma, minFee, maxFee)
 ///
 ///      The result is returned to the PoolManager with `LPFeeLibrary.OVERRIDE_FEE_FLAG`.
-contract DynamicVolatilityFeeHook is Ownable {
+contract DynamicVolatilityFeeHook is Ownable2Step {
     using PoolIdLibrary for PoolKey;
     using StateLibrary for IPoolManager;
     using LPFeeLibrary for uint24;
@@ -144,10 +145,22 @@ contract DynamicVolatilityFeeHook is Ownable {
         if (address(_poolManager) == address(0)) revert ZeroAddress();
         poolManager = _poolManager;
 
-        Hooks.Permissions memory permissions;
-        permissions.afterInitialize = true;
-        permissions.beforeSwap = true;
-        permissions.afterSwap = true;
+        Hooks.Permissions memory permissions = Hooks.Permissions({
+            beforeInitialize: false,
+            afterInitialize: true,
+            beforeAddLiquidity: false,
+            afterAddLiquidity: false,
+            beforeRemoveLiquidity: false,
+            afterRemoveLiquidity: false,
+            beforeSwap: true,
+            afterSwap: true,
+            beforeDonate: false,
+            afterDonate: false,
+            beforeSwapReturnDelta: false,
+            afterSwapReturnDelta: false,
+            afterAddLiquidityReturnDelta: false,
+            afterRemoveLiquidityReturnDelta: false
+        });
         Hooks.validateHookPermissions(IHooks(address(this)), permissions);
     }
 
@@ -166,8 +179,11 @@ contract DynamicVolatilityFeeHook is Ownable {
         if (!key.fee.isDynamicFee()) revert NotDynamicFeePool();
 
         PoolId id = key.toId();
+        // A uint64 timestamp is safe for any realistic chain age.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 timestamp = uint64(block.timestamp);
         _states[id] = VolatilityState({
-            lastSqrtPriceX96: sqrtPriceX96, lastTimestamp: uint64(block.timestamp), ewmaAbsReturn: 0, initialized: true
+            lastSqrtPriceX96: sqrtPriceX96, lastTimestamp: timestamp, ewmaAbsReturn: 0, initialized: true
         });
         emit PoolInitialized(id, sqrtPriceX96);
         return IHooks.afterInitialize.selector;
@@ -286,8 +302,12 @@ contract DynamicVolatilityFeeHook is Ownable {
         uint256 nextEwma = Math.mulDiv(decayed, WAD - alpha, WAD) + Math.mulDiv(observation, alpha, WAD);
         if (nextEwma > type(uint128).max) nextEwma = type(uint128).max;
 
+        // nextEwma is saturated to the storage width above, so this cast cannot truncate.
+        // forge-lint: disable-next-line(unsafe-typecast)
         s.ewmaAbsReturn = uint128(nextEwma);
         s.lastSqrtPriceX96 = currentPrice;
+        // A uint64 timestamp is safe for any realistic chain age.
+        // forge-lint: disable-next-line(unsafe-typecast)
         s.lastTimestamp = uint64(block.timestamp);
 
         emit VolatilityUpdated(id, observation, nextEwma);
@@ -313,6 +333,8 @@ contract DynamicVolatilityFeeHook is Ownable {
     function _clamp(uint256 fee) internal view returns (uint24) {
         if (fee < minFee) return minFee;
         if (fee > maxFee) return maxFee;
+        // maxFee is bounded by MAX_FEE_CEILING (1_000_000), which fits in uint24.
+        // forge-lint: disable-next-line(unsafe-typecast)
         return uint24(fee);
     }
 }
