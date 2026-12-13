@@ -10,6 +10,7 @@ lcov.info
 # Environment
 .env
 .env.*
+!.env.example
 
 # OS / editor
 .DS_Store
