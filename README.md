@@ -261,6 +261,43 @@ suffix, e.g. `Flags: 4288` (`0x10C0`).
 
 ---
 
+## Local end-to-end demo
+
+One command spins up a throwaway Anvil chain, deploys a real `PoolManager`, a hook-enabled
+dynamic-fee pool and liquidity, executes swaps, then verifies the fee response **on-chain**:
+
+```bash
+export PATH="$HOME/.foundry/bin:$PATH"
+./script/demo.sh
+```
+
+Sample run:
+
+```text
+=== Dynamic volatility fee hook ===
+hook flags (0x10C0 = 4288): 4288
+fee unit = hundredths of a bip (1_000_000 = 100%)
+base fee:                        500
+fee before any swap (calm):      500
+after 0.001 token0 sell, volatility (WAD): 199700399450748
+fee after swap 1 (raised):       699
+after 0.1 token0 sell, volatility (WAD): 200159760319560597
+fee after swap 2 (higher):       10000
+
+--- verified against the live Anvil chain (not the simulation) ---
+fee now:          10000 (hundredths of a bip)
+volatility now:   200159760319560597 (WAD)
+advancing chain time by 3601s (past the 1h decay window) ...
+fee after decay:  500 (back to base)
+volatility after: 0
+```
+
+The driver starts and stops Anvil itself and uses Anvil's publicly known account #0 — no keys
+or funds are needed. The narration lives in `script/LocalDemo.s.sol`; `script/demo.sh` runs it
+and re-queries the deployed hook with `cast` to prove the values above come from the chain.
+
+---
+
 ## Design decisions & limitations
 
 - **Single global fee policy.** Fee parameters are shared by every pool that uses the hook.
@@ -298,5 +335,7 @@ uniswap-v4-dynamic-fee-hook/
 │   ├── HookHardening.t.sol
 │   └── utils/HookMiner.sol
 └── script/
-    └── Deploy.s.sol
+    ├── Deploy.s.sol
+    ├── LocalDemo.s.sol
+    └── demo.sh
 ```
